@@ -904,20 +904,7 @@
         async function runCloudTask() {
             if (!uploadedFile) throw new Error("Please upload an image first");
 
-            // Get token from centralized management (Personal -> Global)
-            let token = localStorage.getItem('modelscope_api_token');
-            
-            if (!token) {
-                try {
-                    const res = await fetch('/api/config/token');
-                    if (res.ok) {
-                        const data = await res.json();
-                        if (data.token) token = data.token;
-                    }
-                } catch (e) {
-                    console.warn("Failed to fetch global token", e);
-                }
-            }
+            let token = localStorage.getItem('modelscope_api_token') || '';
 
             if (!token) {
                 if (window.parent && typeof window.parent.openTokenModal === 'function') {

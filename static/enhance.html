@@ -681,17 +681,6 @@
                     const prompt = document.getElementById('msPromptInput').value.trim()
                         || 'masterpiece, best quality, ultra-detailed, high resolution';
                     let token = localStorage.getItem('modelscope_api_token') || '';
-                    if (!token) {
-                        try {
-                            const tokenRes = await fetch('/api/config/token');
-                            if (tokenRes.ok) {
-                                const tokenData = await tokenRes.json();
-                                token = tokenData.token || '';
-                            }
-                        } catch (e) {
-                            console.warn('Failed to fetch ModelScope token', e);
-                        }
-                    }
                     const msRes = await fetch('/api/ms/generate', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
