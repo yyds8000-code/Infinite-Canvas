@@ -58,9 +58,57 @@ logging.getLogger("uvicorn.access").addFilter(QuietAccessLogFilter())
 
 app = FastAPI()
 
+# --- Optional API-key authentication gate ---
+# Set ACCESS_TOKEN in the environment (or API/.env) to require a Bearer token
+# on every request.  Leave unset to keep the server open (local-only use).
+_ACCESS_TOKEN: str = ""
+
+def _resolve_access_token() -> str:
+    return os.getenv("ACCESS_TOKEN", "").strip()
+
+class _AccessTokenMiddleware:
+    """Reject requests that do not carry a valid Bearer token when ACCESS_TOKEN is configured."""
+
+    _PUBLIC_PREFIXES = ("/static/", "/output/", "/assets/")
+
+    def __init__(self, application):
+        self.app = application
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            token = _resolve_access_token()
+            if token:
+                path = scope.get("path", "")
+                if not any(path.startswith(p) for p in self._PUBLIC_PREFIXES):
+                    headers = dict(scope.get("headers", []))
+                    auth = (headers.get(b"authorization") or b"").decode("utf-8", errors="ignore")
+                    query = (scope.get("query_string") or b"").decode("utf-8", errors="ignore")
+                    token_from_qs = ""
+                    for part in query.split("&"):
+                        if part.startswith("access_token="):
+                            token_from_qs = urllib.parse.unquote(part.split("=", 1)[1])
+                            break
+                    bearer = auth[len("Bearer "):].strip() if auth.lower().startswith("bearer ") else ""
+                    if bearer != token and token_from_qs != token:
+                        if scope["type"] == "http":
+                            response = JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+                            await response(scope, receive, send)
+                            return
+                        else:
+                            from starlette.websockets import WebSocketClose
+                            close = WebSocketClose(code=4401, reason="Unauthorized")
+                            await close(scope, receive, send)
+                            return
+        await self.app(scope, receive, send)
+
+app.add_middleware(_AccessTokenMiddleware)
+
+_CORS_ORIGINS_RAW = os.getenv("CORS_ALLOWED_ORIGINS", "").strip()
+_CORS_ORIGINS = [o.strip() for o in _CORS_ORIGINS_RAW.split(",") if o.strip()] if _CORS_ORIGINS_RAW else []
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_CORS_ORIGINS or ["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -192,6 +240,7 @@ RUNNINGHUB_WORKFLOW_STORE_FILE = os.path.join(DATA_DIR, "runninghub_workflows.js
 GLOBAL_CONFIG_FILE = os.path.join(BASE_DIR, "global_config.json")
 CANVAS_TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 LOCAL_IMAGE_IMPORT_MAX_BYTES = int(os.getenv("LOCAL_IMAGE_IMPORT_MAX_BYTES", str(50 * 1024 * 1024)))
+UPLOAD_MAX_BYTES = int(os.getenv("UPLOAD_MAX_BYTES", str(50 * 1024 * 1024)))
 LOCAL_IMAGE_IMPORT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RUNNINGHUB_THUMBNAIL_EXTS = (".jpg",)
 
@@ -1482,6 +1531,8 @@ class OnlineImageRequest(BaseModel):
 
 CANVAS_TASKS: Dict[str, Dict[str, Any]] = {}
 CANVAS_TASK_LOCK = Lock()
+CANVAS_TASK_MAX = 500
+CANVAS_TASK_TTL = 3600
 
 class CanvasVideoRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=VIDEO_PROMPT_MAX_LENGTH)
@@ -4032,6 +4083,8 @@ async def upload_image(files: List[UploadFile] = File(...)):
     files_content = []
     for file in files:
         content = await file.read()
+        if len(content) > UPLOAD_MAX_BYTES:
+            raise HTTPException(status_code=413, detail=f"文件过大（限制 {UPLOAD_MAX_BYTES // 1024 // 1024}MB）")
         files_content.append((file, content))
 
     for file, content in files_content:
@@ -4064,6 +4117,8 @@ async def upload_ai_reference(files: List[UploadFile] = File(...)):
         content = await file.read()
         if not content:
             continue
+        if len(content) > UPLOAD_MAX_BYTES:
+            raise HTTPException(status_code=413, detail=f"文件过大（限制 {UPLOAD_MAX_BYTES // 1024 // 1024}MB）")
         ext = os.path.splitext(file.filename or "")[1].lower()
         content_type = (file.content_type or "").lower()
         kind = "image"
@@ -4115,10 +4170,12 @@ async def runninghub_app_info(webappId: str = ""):
         raise HTTPException(status_code=400, detail="webappId 必填")
     provider = runninghub_provider()
     api_key = runninghub_api_key(provider)
-    url = runninghub_endpoint_url(provider, f"/api/webapp/apiCallDemo?apiKey={urllib.parse.quote(api_key)}&webappId={urllib.parse.quote(webapp_id)}")
+    url = runninghub_endpoint_url(provider, f"/api/webapp/apiCallDemo?webappId={urllib.parse.quote(webapp_id)}")
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0)) as client:
         try:
-            response = await client.get(url, headers=runninghub_app_headers(False))
+            rh_headers = runninghub_app_headers(False)
+            rh_headers["X-API-Key"] = api_key
+            response = await client.get(url, headers=rh_headers)
             raw = response.json()
         except httpx.HTTPStatusError as exc:
             raise HTTPException(status_code=exc.response.status_code, detail=exc.response.text[:500]) from exc
@@ -4501,17 +4558,15 @@ async def save_providers(payload: List[ApiProviderPayload]):
 
 @app.get("/api/config/token")
 async def get_global_token():
-    # 优先读 env，回退到 global_config.json（兼容旧数据）
-    if MODELSCOPE_API_KEY:
-        return {"token": MODELSCOPE_API_KEY}
-    if os.path.exists(GLOBAL_CONFIG_FILE):
+    has_key = bool(MODELSCOPE_API_KEY)
+    if not has_key and os.path.exists(GLOBAL_CONFIG_FILE):
         try:
             with open(GLOBAL_CONFIG_FILE, 'r', encoding='utf-8') as f:
                 config = json.load(f)
-                return {"token": config.get("modelscope_token", "")}
-        except:
+                has_key = bool(config.get("modelscope_token", ""))
+        except Exception:
             pass
-    return {"token": ""}
+    return {"has_token": has_key}
 
 # --- 在线生图 (COMFLY) ---
 
@@ -4769,10 +4824,22 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
                 "updated_at": time.time(),
             })
 
+def _evict_stale_canvas_tasks():
+    now = time.time()
+    stale = [k for k, v in CANVAS_TASKS.items()
+             if now - v.get("updated_at", 0) > CANVAS_TASK_TTL]
+    for k in stale:
+        CANVAS_TASKS.pop(k, None)
+    if len(CANVAS_TASKS) > CANVAS_TASK_MAX:
+        by_age = sorted(CANVAS_TASKS.items(), key=lambda kv: kv[1].get("updated_at", 0))
+        for k, _ in by_age[:len(CANVAS_TASKS) - CANVAS_TASK_MAX]:
+            CANVAS_TASKS.pop(k, None)
+
 @app.post("/api/canvas-image-tasks")
 async def create_canvas_image_task(payload: OnlineImageRequest):
     task_id = f"canvas_img_{uuid.uuid4().hex}"
     with CANVAS_TASK_LOCK:
+        _evict_stale_canvas_tasks()
         CANVAS_TASKS[task_id] = {
             "id": task_id,
             "type": "online-image",
@@ -5841,7 +5908,7 @@ async def delete_history(req: DeleteHistoryRequest):
             return {"success": False, "message": "Record not found"}
     except Exception as e:
         print(f"Delete history error: {e}")
-        return {"success": False, "message": str(e)}
+        return {"success": False, "message": "Internal error while deleting history record"}
 
 # --- ModelScope 角度控制 ---
 
@@ -6105,7 +6172,7 @@ async def generate_cloud(req: CloudGenRequest):
         raise
     except Exception as e:
         print(f"Cloud generation error: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=500, detail="Cloud image generation failed")
 
 # --- ModelScope 通用图片生成（支持图生图） ---
 
@@ -6211,7 +6278,7 @@ async def ms_generate(req: MsGenerateRequest):
         raise
     except Exception as e:
         print(f"MS generate error: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=500, detail="ModelScope image generation failed")
 
 # --- 本地 ComfyUI 生图 ---
 
@@ -6965,5 +7032,7 @@ def run_workflow(name: str, payload: WorkflowRunRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=3000)
+    _host = os.getenv("HOST", "127.0.0.1")
+    _port = int(os.getenv("PORT", "3000"))
+    uvicorn.run(app, host=_host, port=_port)
 
